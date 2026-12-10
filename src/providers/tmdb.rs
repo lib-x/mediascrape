@@ -1,11 +1,14 @@
 //! TMDB v3 REST。认证使用 “API Read Access Token (v4)” 作为 Bearer。
 use crate::{
-    Error, ExternalIds, MediaKind, MediaMetadata, MetadataProvider, Person, Query, Result,
+    ApiEndpoint, CandidateHit, Error, ExternalIds, MediaKind, MediaMetadata, MetadataProvider,
+    Person, Query, Result, endpoint::legacy_request,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use std::fmt;
+
+const API: &str = "https://api.themoviedb.org/3";
 
 /// Metadata provider for TMDB movies, series and individual episodes.
 #[derive(Clone)]
@@ -13,6 +16,7 @@ pub struct Tmdb {
     http: reqwest::Client,
     token: String,
     base: String,
+    endpoint: Option<ApiEndpoint>,
     image_base: String,
 }
 
@@ -33,14 +37,27 @@ impl Tmdb {
         Self {
             http,
             token: token.into(),
-            base: "https://api.themoviedb.org/3".into(),
+            base: API.into(),
+            endpoint: None,
             image_base: "https://image.tmdb.org/t/p".into(),
         }
     }
 
-    /// 自建反代 / 测试时替换。
+    /// Set an exact replacement for the TMDB API base, including its version path.
+    ///
+    /// URLs on other origins do not receive the TMDB token or the provider client’s headers.
+    /// Use [`Self::with_endpoint`] to configure a destination with its own client.
+    #[must_use]
     pub fn base_url(mut self, base: impl Into<String>) -> Self {
         self.base = base.into().trim_end_matches('/').into();
+        self.endpoint = None;
+        self
+    }
+
+    /// Apply a custom destination to TMDB API requests. The TMDB token is withheld.
+    #[must_use]
+    pub fn with_endpoint(mut self, endpoint: ApiEndpoint) -> Self {
+        self.endpoint = Some(endpoint);
         self
     }
 
@@ -49,21 +66,49 @@ impl Tmdb {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<Option<T>> {
-        super::json(
-            self.http
-                .get(format!("{}{path}", self.base))
-                .bearer_auth(&self.token)
-                .query(params),
-        )
-        .await
+        let mut logical =
+            reqwest::Url::parse(&format!("{API}{path}")).expect("valid TMDB API path");
+        logical.query_pairs_mut().extend_pairs(params);
+        let method = reqwest::Method::GET;
+        let request = match &self.endpoint {
+            Some(endpoint) => endpoint.request(method, &logical)?,
+            None => {
+                let (request, official) = legacy_request(
+                    &self.http,
+                    method,
+                    &logical,
+                    &format!("{}{path}", self.base),
+                )?;
+                if official {
+                    request.bearer_auth(&self.token)
+                } else {
+                    request
+                }
+            }
+        };
+        super::json(request).await
     }
 
-    async fn resolve_id(
-        &self,
-        q: &Query,
-        endpoint: &str,
-        year_key: &'static str,
-    ) -> Result<Option<u64>> {
+    async fn search_titles(&self, q: &Query) -> Result<Vec<Hit>> {
+        if q.title.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (endpoint, year_key) = if q.kind == MediaKind::Movie {
+            ("/search/movie", "year")
+        } else {
+            ("/search/tv", "first_air_date_year")
+        };
+        let mut params = vec![("query", q.title.clone()), ("language", q.language.clone())];
+        if let Some(year) = q.year {
+            params.push((year_key, year.to_string()));
+        }
+        Ok(self
+            .get::<SearchResp>(endpoint, &params)
+            .await?
+            .map_or_else(Vec::new, |response| response.results))
+    }
+
+    async fn resolve_id(&self, q: &Query) -> Result<Option<u64>> {
         if let Some(id) = q.ids.tmdb {
             return if id == 0 {
                 Err(Error::InvalidQuery("invalid TMDB ID".into()))
@@ -72,9 +117,7 @@ impl Tmdb {
             };
         }
         if let Some(id) = q.ids.imdb.as_ref() {
-            if !id.strip_prefix("tt").is_some_and(|suffix| {
-                (5..=16).contains(&suffix.len()) && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            }) {
+            if !crate::model::valid_imdb_id(id) {
                 return Err(Error::InvalidQuery("invalid IMDb ID".into()));
             }
             let found: Option<FindResp> = self
@@ -86,34 +129,36 @@ impl Tmdb {
                     ],
                 )
                 .await?;
-            return Ok(found.and_then(|result| {
-                let hits = if q.kind == MediaKind::Movie {
-                    result.movie_results
-                } else {
-                    result.tv_results
-                };
-                single_id(hits.into_iter())
+            return Ok(found.and_then(|result| match q.kind {
+                MediaKind::Movie => single_id(result.movie_results.into_iter().map(|hit| hit.id)),
+                MediaKind::Series => single_id(result.tv_results.into_iter().map(|hit| hit.id)),
+                MediaKind::Episode if result.tv_episode_results.is_empty() => {
+                    single_id(result.tv_results.into_iter().map(|hit| hit.id))
+                }
+                MediaKind::Episode => single_id(
+                    result
+                        .tv_episode_results
+                        .into_iter()
+                        .filter(|hit| {
+                            Some(hit.season_number) == q.season
+                                && Some(hit.episode_number) == q.episode
+                        })
+                        .map(|hit| hit.show_id),
+                ),
             }));
         }
         let normalized = super::norm(&q.title);
         if normalized.is_empty() {
             return Ok(None);
         }
-        let mut params = vec![("query", q.title.clone()), ("language", q.language.clone())];
-        if let Some(year) = q.year {
-            params.push((year_key, year.to_string()));
-        }
-        let Some(found) = self.get::<SearchResp>(endpoint, &params).await? else {
-            return Ok(None);
-        };
-        let hits = found.results.into_iter().filter(|hit| {
+        let hits = self.search_titles(q).await?.into_iter().filter(|hit| {
             let title_matches = [hit.title.as_deref(), hit.original_title.as_deref()]
                 .into_iter()
                 .flatten()
                 .any(|title| super::norm(title) == normalized);
             title_matches && q.year.is_none_or(|year| Some(year) == year_of(&hit.date))
         });
-        Ok(single_id(hits))
+        Ok(single_id(hits.map(|hit| hit.id)))
     }
 
     fn img(&self, size: &str, path: Option<String>) -> Option<String> {
@@ -122,7 +167,7 @@ impl Tmdb {
     }
 
     async fn movie(&self, q: &Query) -> Result<Option<MediaMetadata>> {
-        let Some(id) = self.resolve_id(q, "/search/movie", "year").await? else {
+        let Some(id) = self.resolve_id(q).await? else {
             return Ok(None);
         };
         let Some(d) = self
@@ -137,14 +182,11 @@ impl Tmdb {
         else {
             return Ok(None);
         };
-        Ok(Some(self.to_meta(d, MediaKind::Movie)))
+        Ok(Some(self.to_meta(d, MediaKind::Movie, id)?))
     }
 
     async fn series(&self, q: &Query) -> Result<Option<MediaMetadata>> {
-        let Some(id) = self
-            .resolve_id(q, "/search/tv", "first_air_date_year")
-            .await?
-        else {
+        let Some(id) = self.resolve_id(q).await? else {
             return Ok(None);
         };
         let Some(d) = self
@@ -159,7 +201,7 @@ impl Tmdb {
         else {
             return Ok(None);
         };
-        Ok(Some(self.to_meta(d, MediaKind::Series)))
+        Ok(Some(self.to_meta(d, MediaKind::Series, id)?))
     }
 
     async fn episode(&self, q: &Query) -> Result<Option<MediaMetadata>> {
@@ -168,29 +210,33 @@ impl Tmdb {
                 "episode query needs season and episode".into(),
             ));
         };
-        let Some(id) = self
-            .resolve_id(q, "/search/tv", "first_air_date_year")
-            .await?
-        else {
+        let Some(id) = self.resolve_id(q).await? else {
             return Ok(None);
         };
-        let lang = ("language", q.language.clone());
-        let Some(series) = self
-            .get::<Details>(
-                &format!("/tv/{id}"),
-                &[lang.clone(), ("append_to_response", "external_ids".into())],
-            )
-            .await?
-        else {
+        let series_path = format!("/tv/{id}");
+        let episode_path = format!("/tv/{id}/season/{s}/episode/{e}");
+        let series_params = [("language", q.language.clone())];
+        let episode_params = [
+            ("language", q.language.clone()),
+            ("append_to_response", "external_ids".into()),
+        ];
+        let (series, episode) = futures::try_join!(
+            self.get::<Details>(&series_path, &series_params),
+            self.get::<EpisodeDetails>(&episode_path, &episode_params),
+        )?;
+        let (Some(series), Some(ep)) = (series, episode) else {
             return Ok(None);
         };
-        let Some(ep) = self
-            .get::<EpisodeDetails>(&format!("/tv/{id}/season/{s}/episode/{e}"), &[lang])
-            .await?
-        else {
-            return Ok(None);
-        };
-        let ext = series.external_ids.unwrap_or_default();
+        if series.id != id
+            || ep.id == 0
+            || ep.season_number.is_some_and(|number| number != s)
+            || ep.episode_number.is_some_and(|number| number != e)
+        {
+            return Err(Error::InvalidResponse(
+                "TMDB response did not match the requested episode",
+            ));
+        }
+        let ext = ep.external_ids.unwrap_or_default();
         Ok(Some(MediaMetadata {
             kind: MediaKind::Episode,
             title: ep.name.unwrap_or_default(),
@@ -203,10 +249,12 @@ impl Tmdb {
             votes: ep.vote_count,
             poster: self.img("w500", series.poster_path),
             backdrop: self.img("original", ep.still_path),
+            directors: directors(ep.crew),
+            cast: self.cast(ep.guest_stars),
             season: Some(s),
             episode: Some(e),
             ids: ExternalIds {
-                tmdb: Some(id),
+                tmdb: Some(ep.id),
                 imdb: ext.imdb_id,
                 tvdb: ext.tvdb_id,
                 ..Default::default()
@@ -215,7 +263,25 @@ impl Tmdb {
         }))
     }
 
-    fn to_meta(&self, d: Details, kind: MediaKind) -> MediaMetadata {
+    fn cast(&self, credits: Vec<Cast>) -> Vec<Person> {
+        credits
+            .into_iter()
+            .filter(|person| !person.name.trim().is_empty())
+            .take(20)
+            .map(|person| Person {
+                name: person.name,
+                role: person.character.filter(|role| !role.is_empty()),
+                photo: self.img("w185", person.profile_path),
+            })
+            .collect()
+    }
+
+    fn to_meta(&self, d: Details, kind: MediaKind, id: u64) -> Result<MediaMetadata> {
+        if d.id != id {
+            return Err(Error::InvalidResponse(
+                "TMDB subject ID did not match the request",
+            ));
+        }
         let date = d
             .release_date
             .clone()
@@ -228,7 +294,7 @@ impl Tmdb {
         } else {
             d.production_countries.into_iter().map(|c| c.name).collect()
         };
-        MediaMetadata {
+        Ok(MediaMetadata {
             kind,
             title: d.title.unwrap_or_default(),
             original_title: d.original_title.unwrap_or_default(),
@@ -245,22 +311,8 @@ impl Tmdb {
             genres: d.genres.into_iter().map(|g| g.name).collect(),
             studios: d.production_companies.into_iter().map(|c| c.name).collect(),
             countries,
-            directors: credits
-                .crew
-                .iter()
-                .filter(|c| c.job.as_deref() == Some("Director"))
-                .map(|c| c.name.clone())
-                .collect(),
-            cast: credits
-                .cast
-                .into_iter()
-                .take(20)
-                .map(|c| Person {
-                    name: c.name,
-                    role: c.character.filter(|s| !s.is_empty()),
-                    photo: self.img("w185", c.profile_path),
-                })
-                .collect(),
+            directors: directors(credits.crew),
+            cast: self.cast(credits.cast),
             poster: self.img("w500", d.poster_path),
             backdrop: self.img("original", d.backdrop_path),
             ids: ExternalIds {
@@ -270,7 +322,7 @@ impl Tmdb {
                 ..Default::default()
             },
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -282,6 +334,36 @@ impl MetadataProvider for Tmdb {
     fn supports(&self, _kind: MediaKind) -> bool {
         true
     }
+    async fn candidates(&self, query: &Query) -> Result<Vec<CandidateHit>> {
+        let kind = if query.kind == MediaKind::Movie {
+            MediaKind::Movie
+        } else {
+            MediaKind::Series
+        };
+        Ok(self
+            .search_titles(query)
+            .await?
+            .into_iter()
+            .filter_map(|hit| {
+                let title = hit.title.or_else(|| hit.original_title.clone())?;
+                Some(CandidateHit {
+                    provider: self.name(),
+                    id: hit.id.to_string(),
+                    kind,
+                    title,
+                    alternate_title: hit.original_title,
+                    year: year_of(&hit.date),
+                    poster: self.img("w342", hit.poster_path),
+                })
+            })
+            .collect())
+    }
+
+    #[cfg(feature = "linked-ids")]
+    fn accepts_linked_ids(&self, ids: &ExternalIds) -> bool {
+        ids.tmdb.is_some() || ids.imdb.is_some()
+    }
+
     async fn fetch(&self, q: &Query) -> Result<Option<MediaMetadata>> {
         match q.kind {
             MediaKind::Movie => self.movie(q).await,
@@ -310,6 +392,7 @@ struct Hit {
     original_title: Option<String>,
     #[serde(alias = "release_date", alias = "first_air_date")]
     date: Option<String>,
+    poster_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -318,10 +401,19 @@ struct FindResp {
     movie_results: Vec<Hit>,
     #[serde(default)]
     tv_results: Vec<Hit>,
+    #[serde(default)]
+    tv_episode_results: Vec<EpisodeHit>,
 }
 
-fn single_id(hits: impl Iterator<Item = Hit>) -> Option<u64> {
-    let mut ids = hits.map(|hit| hit.id).filter(|&id| id > 0);
+#[derive(Deserialize)]
+struct EpisodeHit {
+    show_id: u64,
+    season_number: u32,
+    episode_number: u32,
+}
+
+fn single_id(ids: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut ids = ids.filter(|&id| id > 0);
     let first = ids.next()?;
     ids.all(|id| id == first).then_some(first)
 }
@@ -381,6 +473,15 @@ struct Crew {
     name: String,
     job: Option<String>,
 }
+fn directors(crew: Vec<Crew>) -> Vec<String> {
+    crew.into_iter()
+        .filter(|person| {
+            person.job.as_deref() == Some("Director") && !person.name.trim().is_empty()
+        })
+        .map(|person| person.name)
+        .collect()
+}
+
 #[derive(Deserialize, Default)]
 struct ExtIds {
     imdb_id: Option<String>,
@@ -389,6 +490,14 @@ struct ExtIds {
 
 #[derive(Deserialize)]
 struct EpisodeDetails {
+    id: u64,
+    season_number: Option<u32>,
+    episode_number: Option<u32>,
+    external_ids: Option<ExtIds>,
+    #[serde(default)]
+    crew: Vec<Crew>,
+    #[serde(default)]
+    guest_stars: Vec<Cast>,
     name: Option<String>,
     overview: Option<String>,
     air_date: Option<String>,

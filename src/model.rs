@@ -14,9 +14,9 @@ pub enum MediaKind {
 }
 
 /// 各站点的外部 ID，用于跨源关联和精确匹配（填了就跳过搜索）。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExternalIds {
-    /// TMDB movie or series ID.
+    /// TMDB record ID. Episode queries accept the series ID here.
     pub tmdb: Option<u64>,
     /// IMDb title identifier, including the `tt` prefix.
     pub imdb: Option<String>,
@@ -29,7 +29,7 @@ pub struct ExternalIds {
 }
 
 /// 查询条件。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Query {
     /// Movie, series, or individual episode.
     pub kind: MediaKind,
@@ -157,4 +157,59 @@ pub struct MediaMetadata {
     pub ids: ExternalIds,
     /// 贡献了数据的 provider 名，按优先级排序
     pub sources: Vec<String>,
+}
+
+/// A catalogue candidate that the caller can display or select for a later lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct CandidateHit {
+    /// Stable provider name used in search reports and field priorities.
+    pub provider: &'static str,
+    /// ID in the provider's own catalogue.
+    pub id: String,
+    /// Kind of the catalogue entry. A series result can identify the parent of an episode.
+    pub kind: MediaKind,
+    /// Main display title.
+    pub title: String,
+    /// Alternative or original-language title where available.
+    pub alternate_title: Option<String>,
+    /// Release year or first-air year where available.
+    pub year: Option<u16>,
+    /// Poster image URL.
+    pub poster: Option<String>,
+}
+
+impl CandidateHit {
+    /// Create a candidate with the fields required to identify it in its catalogue.
+    #[must_use]
+    pub fn new(
+        provider: &'static str,
+        id: impl Into<String>,
+        kind: MediaKind,
+        title: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            id: id.into(),
+            kind,
+            title: title.into(),
+            alternate_title: None,
+            year: None,
+            poster: None,
+        }
+    }
+}
+
+#[cfg(any(feature = "linked-ids", feature = "tmdb", feature = "douban"))]
+pub(crate) fn valid_imdb_id(id: &str) -> bool {
+    id.strip_prefix("tt").is_some_and(|suffix| {
+        (5..=16).contains(&suffix.len()) && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[cfg(any(feature = "linked-ids", feature = "douban"))]
+pub(crate) fn valid_douban_id(id: &str) -> bool {
+    (1..=16).contains(&id.len())
+        && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
 }

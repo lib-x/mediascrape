@@ -1,14 +1,18 @@
 # Porting notes
 
-The supplied project was already Rust. The areas compared with implementations in other languages are mapped below. No upstream code was copied.
+The starting project was Rust. The comparisons below informed the public behavior. The Rust implementation uses its own matching rules and provider types.
 
-| Reference behavior | Rust API | Regression coverage |
+| Source reference | Rust capability | Regression coverage |
 | --- | --- | --- |
-| GuessIt-style filename title, year, and episode extraction | `FilenameParser::parse`, `SimpleParser` | `movie`, `episode`, `group_prefix_and_year_in_parens`, `localized_and_numeric_names` |
-| MoviePilot-style source lookup and title disambiguation | `MetadataProvider::fetch`, the `douban` candidate helpers, `Scraper::scrape` | `exact_alias_requires_a_unique_title_and_year`, HTTP provider fixtures |
-| movie-scraper-style Kodi metadata output | `nfo::to_nfo` | `escapes_and_root` |
-| The supplied draft's registration order and per-field preference | `FieldPolicy`, `ScraperBuilder::prefer` | `empty_fields_fall_through`, `per_field_preference` |
+| [MetaTube SDK Go fan-out and ordered deduplication](https://github.com/metatube-community/metatube-sdk-go/blob/7c837fb35b9db85a8d614e1c9aacda3271570f63/engine/movie.go) | `Scraper::search`, `CandidateReport`, `(provider, ID)` deduplication and partial success | `search_deduplicates_only_matching_provider_and_id_pairs`, `scrape_keeps_successful_provider_results_when_a_provider_fails` |
+| [GuessIt season and episode rules](https://github.com/guessit-io/guessit/blob/4507d1cbfa944740f1fe0859baeb22f080a578de/guessit/rules/properties/episodes.py) and [Sonarr episode patterns](https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/NzbDrone.Core/Parser/Parser.cs) | `SimpleParser::parse_filename`, ASCII and Chinese season/episode forms, ranges, parent-directory context, broadcast dates | `localized_and_numeric_names`, `consecutive_episode_markers_and_ranges`, `structural_parent_supplies_series_title`, `broadcast_dates_and_numeric_titles` |
+| [Anitopy numbering and release revisions](https://github.com/igorcmoura/anitopy/blob/1a151905087c99e60bc6915fcd86c2e7fdd247e0/anitopy/parser_number.py) | Fansub group, absolute and fractional episode numbers, release revision and technical hints | `anime_preserves_japanese_counters_and_fractional_numbers`, `keeps_technical_hints_separate_from_lookup_title` |
+| [MoviePilot’s title/ID recognition](https://github.com/jxxghp/MoviePilot/blob/e7966a3464770a32ccbaabcf322ccd34dd1ec4b4/app/modules/douban/__init__.py) and [IMDb lookup](https://github.com/jxxghp/MoviePilot/blob/e7966a3464770a32ccbaabcf322ccd34dd1ec4b4/app/modules/douban/apiv2.py) | Explicit IDs, unique title or alias with year disambiguation, optional IMDb linking, caller-configured endpoints | `douban_matches_aliases_and_reports_ambiguity`, `tmdb_imdb_id_can_resolve_a_douban_title_that_missed`, `conflicting_links_do_not_retry_and_explicit_ids_are_unchanged` |
+| [movie-scraper catalogue and export workflow](https://github.com/lxs-ol/movie-scraper/blob/258353e2d7c14313bdba51c7039f34a9775d1192/README.md) | `Scraper::search`, explicit provider lookup, Kodi XML and artwork URLs | `tmdb_ignores_fuzzy_hits_and_fetches_the_exact_episode`, `writes_one_default_id_and_omits_invalid_xml_characters` |
+| The supplied draft’s field priorities | `FieldPolicy`, `ScraperBuilder::prefer` | `empty_fields_fall_through`, `per_field_preference` |
 
-The parser preserves numeric titles such as `1917` and does not infer episodes from unmarked trailing numbers. Douban and Bangumi supply series-level data. TMDB supplies individual episodes. Catalogue title lookup resolves unique matching records. Callers can supply an explicit provider ID for titles that remain ambiguous. The API returns XML and artwork URLs for the caller to store.
+`ParsedFilename` exposes all explicitly recognized episodes from the parsed season, plus broadcast and technical hints. The corresponding `Query` carries the first episode for provider lookup. Numeric titles and common language words within titles are preserved. The caller can implement `FilenameParser` for additional naming conventions. TMDB supplies individual episodes and their own IDs. Douban and Bangumi supply movie or series metadata.
 
-Verify the standalone package with `cargo build --locked`, `cargo test --locked`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, and `cargo doc --locked --no-deps`.
+The library returns NFO XML and artwork URLs for applications to store. Custom API addresses and credentials come from the caller. Candidate ordering is stable registration order. Fetches can be cached per scraper and rate-limited per provider. A second lookup pass can infer a provider ID only from valid, agreeing first-pass results. The standalone implementation does not depend on the languages or runtimes of the reference projects.
+
+Verification commands include `cargo test --locked --all-features`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo doc --locked --no-deps --all-features`, and `cargo test --locked --no-default-features --features <feature>` for isolated features.

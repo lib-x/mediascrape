@@ -1,6 +1,9 @@
 //! Built-in clients and response parsing for supported metadata providers.
+#[cfg(feature = "bangumi")]
 pub mod bangumi;
+#[cfg(feature = "douban")]
 pub mod douban;
+#[cfg(feature = "tmdb")]
 pub mod tmdb;
 
 /// 标题归一化：小写并只保留字母数字（CJK 也算字母），用于宽松比较。

@@ -1,6 +1,9 @@
 //! Douban subject suggestions and details for movies and series.
 use super::norm;
-use crate::{Error, ExternalIds, MediaKind, MediaMetadata, MetadataProvider, Query, Result};
+use crate::{
+    ApiEndpoint, CandidateHit, Error, ExternalIds, MediaKind, MediaMetadata, MetadataProvider,
+    Person, Query, Result, endpoint::legacy_request,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +11,7 @@ use std::fmt;
 
 const SUGGESTIONS: &str = "https://movie.douban.com/j/subject_suggest";
 const DETAILS: &str = "https://m.douban.com/rexxar/api/v2";
+const IMDB_LOOKUP: &str = "https://frodo.douban.com/api/v2/movie/imdb";
 const USER_AGENT: &str = concat!(
     "lib-x/mediascrape/",
     env!("CARGO_PKG_VERSION"),
@@ -46,10 +50,7 @@ pub struct Candidate {
 /// Validate a numeric Douban subject ID before adding it to an endpoint path.
 #[must_use]
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 16
-        && !id.starts_with('0')
-        && id.bytes().all(|b| b.is_ascii_digit())
+    crate::model::valid_douban_id(id)
 }
 
 fn text(value: &Value, cap: usize) -> String {
@@ -125,6 +126,9 @@ pub struct Douban {
     http: reqwest::Client,
     suggestions_url: String,
     details_url: String,
+    suggestion_endpoint: Option<ApiEndpoint>,
+    details_endpoint: Option<ApiEndpoint>,
+    imdb_endpoint: Option<ApiEndpoint>,
     user_agent: Option<&'static str>,
 }
 
@@ -157,29 +161,105 @@ impl Douban {
             http,
             suggestions_url: SUGGESTIONS.into(),
             details_url: DETAILS.into(),
+            suggestion_endpoint: None,
+            details_endpoint: None,
+            imdb_endpoint: None,
             user_agent: None,
         }
     }
 
-    /// Configure the suggestion endpoint and details base URL for a compatible service.
+    /// Set the exact suggestion URL and the replacement details base, including its API path.
+    ///
+    /// URLs on other origins use an independent client without provider credentials.
     #[must_use]
     pub fn endpoints(mut self, suggestions: &str, details: &str) -> Self {
         self.suggestions_url = suggestions.into();
         self.details_url = details.trim_end_matches('/').into();
+        self.suggestion_endpoint = None;
+        self.details_endpoint = None;
         self
+    }
+
+    /// Apply one custom destination to both Douban APIs.
+    #[must_use]
+    pub fn with_endpoint(self, endpoint: ApiEndpoint) -> Self {
+        self.with_endpoints(endpoint.clone(), endpoint)
+    }
+
+    /// Configure separate destinations for suggestions and subject details.
+    #[must_use]
+    pub fn with_endpoints(mut self, suggestions: ApiEndpoint, details: ApiEndpoint) -> Self {
+        self.suggestion_endpoint = Some(suggestions);
+        self.details_endpoint = Some(details);
+        self
+    }
+
+    /// Enable IMDb-to-Douban lookup through a caller-configured API endpoint.
+    ///
+    /// The destination must implement the Douban IMDb lookup route, including any required
+    /// authentication. The response must include a numeric Douban `id`. `type` is checked
+    /// when supplied. Without this configuration the client uses Douban IDs and title search.
+    #[must_use]
+    pub fn with_imdb_endpoint(mut self, endpoint: ApiEndpoint) -> Self {
+        self.imdb_endpoint = Some(endpoint);
+        self
+    }
+
+    async fn lookup_imdb(
+        &self,
+        imdb: &str,
+        kind: &str,
+        endpoint: &ApiEndpoint,
+    ) -> Result<Option<String>> {
+        if !crate::model::valid_imdb_id(imdb) {
+            return Err(Error::InvalidQuery("invalid IMDb ID".into()));
+        }
+        let logical =
+            reqwest::Url::parse(&format!("{IMDB_LOOKUP}/{imdb}")).expect("valid IMDb lookup URL");
+        let result: Option<Value> = self
+            .get(logical, "", Some(endpoint), "https://m.douban.com/")
+            .await?;
+        Ok(result.and_then(|data| {
+            let id = text(&data["id"], 17);
+            (valid_id(&id) && data["type"].as_str().is_none_or(|found| found == kind)).then_some(id)
+        }))
+    }
+
+    /// Fetch Douban title suggestions for manual review using the configured transport.
+    ///
+    /// # Errors
+    /// Returns an error when Douban rejects the request or returns malformed suggestions.
+    pub async fn suggest(&self, title: &str) -> Result<Vec<Candidate>> {
+        if title.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let raw: Option<Value> = self
+            .get(
+                suggestion_url(title),
+                &self.suggestions_url,
+                self.suggestion_endpoint.as_ref(),
+                "https://movie.douban.com/",
+            )
+            .await?;
+        raw.as_ref()
+            .map(suggestions)
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
     async fn get<T: serde::de::DeserializeOwned>(
         &self,
-        url: &str,
-        params: &[(&str, &str)],
+        logical: reqwest::Url,
+        configured: &str,
+        endpoint: Option<&ApiEndpoint>,
         referer: &str,
     ) -> Result<Option<T>> {
-        let mut request = self
-            .http
-            .get(url)
-            .query(params)
-            .header(reqwest::header::REFERER, referer);
+        let method = reqwest::Method::GET;
+        let mut request = match endpoint {
+            Some(endpoint) => endpoint.request(method, &logical)?,
+            None => legacy_request(&self.http, method, &logical, configured)?.0,
+        }
+        .header(reqwest::header::REFERER, referer);
         if let Some(user_agent) = self.user_agent {
             request = request.header(reqwest::header::USER_AGENT, user_agent);
         }
@@ -189,12 +269,16 @@ impl Douban {
 
 #[derive(Deserialize)]
 struct Details {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    original_title: String,
+    id: Option<Value>,
+    title: Option<String>,
+    original_title: Option<String>,
+    imdb_id: Option<String>,
     year: Option<Value>,
     pubdate: Option<Vec<String>>,
+    durations: Option<Vec<String>>,
+    actors: Option<Vec<Credit>>,
+    directors: Option<Vec<Credit>>,
+    cover_url: Option<String>,
     intro: Option<String>,
     genres: Option<Vec<String>>,
     countries: Option<Vec<String>>,
@@ -203,10 +287,72 @@ struct Details {
 }
 
 #[derive(Deserialize)]
+struct Credit {
+    name: Option<String>,
+    role: Option<String>,
+    avatar: Option<Art>,
+}
+
+impl Credit {
+    fn person(self) -> Option<Person> {
+        let name = nonempty(self.name)?;
+        Some(Person {
+            name,
+            role: nonempty(self.role),
+            photo: self.avatar.and_then(Art::image),
+        })
+    }
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+#[derive(Deserialize)]
 struct Art {
     large: Option<String>,
     normal: Option<String>,
 }
+impl Art {
+    fn image(self) -> Option<String> {
+        nonempty(self.large).or_else(|| nonempty(self.normal))
+    }
+}
+
+fn release_date(value: &str) -> Option<&str> {
+    let day = value.trim().get(..10)?;
+    let (year, rest) = day.split_once('-')?;
+    let (month, day_of_month) = rest.split_once('-')?;
+    let valid = year.len() == 4
+        && year.bytes().all(|byte| byte.is_ascii_digit())
+        && month.len() == 2
+        && month
+            .parse::<u8>()
+            .is_ok_and(|value| (1..=12).contains(&value))
+        && day_of_month.len() == 2
+        && day_of_month
+            .parse::<u8>()
+            .is_ok_and(|value| (1..=31).contains(&value));
+    valid.then_some(day)
+}
+
+fn runtime(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let suffix = value.trim_start_matches(|character: char| character.is_ascii_digit());
+    if !suffix.is_empty()
+        && !suffix.trim_start().starts_with('分')
+        && !suffix.trim_start().starts_with("min")
+    {
+        return None;
+    }
+    value[..value.len() - suffix.len()]
+        .parse()
+        .ok()
+        .filter(|&minutes| minutes > 0)
+}
+
 #[derive(Deserialize)]
 struct Rating {
     value: Option<f32>,
@@ -223,6 +369,34 @@ impl MetadataProvider for Douban {
         kind != MediaKind::Episode
     }
 
+    async fn candidates(&self, query: &Query) -> Result<Vec<CandidateHit>> {
+        let kind = if query.kind == MediaKind::Movie {
+            "movie"
+        } else {
+            "tv"
+        };
+        Ok(self
+            .suggest(&query.title)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.kind == kind)
+            .map(|entry| CandidateHit {
+                provider: self.name(),
+                id: entry.id,
+                title: entry.title,
+                alternate_title: nonempty(Some(entry.alias)),
+                kind: query.kind,
+                year: entry.year.parse().ok(),
+                poster: nonempty(Some(entry.image)),
+            })
+            .collect())
+    }
+
+    #[cfg(feature = "linked-ids")]
+    fn accepts_linked_ids(&self, ids: &ExternalIds) -> bool {
+        ids.douban.is_some() || (self.imdb_endpoint.is_some() && ids.imdb.is_some())
+    }
+
     async fn fetch(&self, query: &Query) -> Result<Option<MediaMetadata>> {
         if !self.supports(query.kind) {
             return Ok(None);
@@ -232,22 +406,24 @@ impl MetadataProvider for Douban {
         } else {
             "tv"
         };
-        let id = match &query.ids.douban {
-            Some(id) if valid_id(id) => id.clone(),
-            Some(_) => return Err(Error::InvalidQuery("invalid Douban subject ID".into())),
+        let mut matched_imdb = None;
+        let mapped_id = match (&query.ids.douban, &query.ids.imdb, &self.imdb_endpoint) {
+            (Some(id), _, _) if valid_id(id) => Some(id.clone()),
+            (Some(_), _, _) => return Err(Error::InvalidQuery("invalid Douban subject ID".into())),
+            (None, Some(imdb), Some(endpoint)) => {
+                let id = self.lookup_imdb(imdb, kind, endpoint).await?;
+                if id.is_some() {
+                    matched_imdb = Some(imdb.clone());
+                }
+                id
+            }
+            _ => None,
+        };
+        let id = match mapped_id {
+            Some(id) => id,
             None if query.title.trim().is_empty() => return Ok(None),
             None => {
-                let Some(raw) = self
-                    .get::<Value>(
-                        &self.suggestions_url,
-                        &[("q", &query.title)],
-                        "https://movie.douban.com/",
-                    )
-                    .await?
-                else {
-                    return Ok(None);
-                };
-                let hits = suggestions(&raw)?;
+                let hits = self.suggest(&query.title).await?;
                 let year = query.year.map(|year| year.to_string());
                 let Some(hit) = exact_candidate(&query.title, year.as_deref(), Some(kind), &hits)
                 else {
@@ -256,44 +432,81 @@ impl MetadataProvider for Douban {
                 hit.id.clone()
             }
         };
+        let logical = reqwest::Url::parse(&format!("{DETAILS}/{kind}/{id}"))
+            .expect("valid details API path with a numeric subject ID");
         let url = format!("{}/{kind}/{id}", self.details_url);
         let Some(details) = self
-            .get::<Details>(&url, &[], "https://m.douban.com/")
+            .get::<Details>(
+                logical,
+                &url,
+                self.details_endpoint.as_ref(),
+                "https://m.douban.com/",
+            )
             .await?
         else {
             return Ok(None);
         };
-        if details.title.trim().is_empty() {
-            return Err(Error::InvalidResponse("Douban subject has no title"));
+        let title =
+            nonempty(details.title).ok_or(Error::InvalidResponse("Douban subject has no title"))?;
+        if details.id.is_some_and(|value| text(&value, 17) != id) {
+            return Err(Error::InvalidResponse(
+                "Douban subject ID did not match the request",
+            ));
         }
+        let date = details
+            .pubdate
+            .unwrap_or_default()
+            .iter()
+            .find_map(|date| release_date(date).map(str::to_owned));
+        let year = details
+            .year
+            .and_then(|year| text(&year, 8).parse().ok())
+            .or_else(|| {
+                date.as_deref()
+                    .and_then(|value| value.get(..4)?.parse().ok())
+            });
         Ok(Some(MediaMetadata {
             kind: query.kind,
-            title: details.title,
-            original_title: details.original_title,
-            year: details.year.and_then(|year| text(&year, 8).parse().ok()),
-            release_date: details
-                .pubdate
+            title,
+            original_title: nonempty(details.original_title).unwrap_or_default(),
+            year,
+            release_date: date,
+            runtime_minutes: details
+                .durations
                 .unwrap_or_default()
-                .into_iter()
-                .find_map(|date| {
-                    let day = date.get(..10)?;
-                    let bytes = day.as_bytes();
-                    (bytes[4] == b'-'
-                        && bytes[7] == b'-'
-                        && bytes
-                            .iter()
-                            .enumerate()
-                            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit()))
-                    .then(|| day.to_owned())
-                }),
-            overview: details.intro.unwrap_or_default(),
+                .iter()
+                .find_map(|duration| runtime(duration)),
+            overview: nonempty(details.intro).unwrap_or_default(),
             genres: details.genres.unwrap_or_default(),
             countries: details.countries.unwrap_or_default(),
-            poster: details.pic.and_then(|art| art.large.or(art.normal)),
-            rating: details.rating.as_ref().and_then(|rating| rating.value),
+            directors: details
+                .directors
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|credit| nonempty(credit.name))
+                .collect(),
+            cast: details
+                .actors
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(Credit::person)
+                .collect(),
+            poster: details
+                .pic
+                .and_then(Art::image)
+                .or_else(|| nonempty(details.cover_url)),
+            rating: details
+                .rating
+                .as_ref()
+                .and_then(|rating| rating.value)
+                .filter(|score| (0.0..=10.0).contains(score)),
             votes: details.rating.and_then(|rating| rating.count),
             ids: ExternalIds {
                 douban: Some(id),
+                imdb: details
+                    .imdb_id
+                    .filter(|id| crate::model::valid_imdb_id(id))
+                    .or(matched_imdb),
                 ..Default::default()
             },
             ..Default::default()

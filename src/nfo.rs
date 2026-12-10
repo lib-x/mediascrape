@@ -1,11 +1,24 @@
 //! Kodi 风格 NFO 输出，Jellyfin / Emby / Kodi 都能读取。
 use crate::{MediaKind, MediaMetadata};
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+fn esc(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for symbol in value.chars() {
+        match symbol {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\t'
+            | '\r'
+            | '\n'
+            | '\u{20}'..='\u{d7ff}'
+            | '\u{e000}'..='\u{fffd}'
+            | '\u{10000}'..='\u{10ffff}' => escaped.push(symbol),
+            _ => {}
+        }
+    }
+    escaped
 }
 
 fn tag(out: &mut String, name: &str, val: &str) {
@@ -55,13 +68,18 @@ pub fn to_nfo(m: &MediaMetadata) -> String {
             v,
         );
     }
-    if let Some(r) = m.rating {
+    if let Some(r) = m.rating.filter(|score| (0.0..=10.0).contains(score)) {
+        let rating_name = match m.sources.as_slice() {
+            [source] => source,
+            _ => "default",
+        };
         s.push_str(&format!(
             "  <ratings>\n    <rating name=\"{}\" max=\"10\" default=\"true\">\n      <value>{r:.1}</value>\n      <votes>{}</votes>\n    </rating>\n  </ratings>\n",
-            esc(m.sources.first().map(String::as_str).unwrap_or("default")),
+            esc(rating_name),
             m.votes.unwrap_or(0),
         ));
     }
+    let mut first_id = true;
     for (kind, id) in [
         ("tmdb", m.ids.tmdb.map(|v| v.to_string())),
         ("imdb", m.ids.imdb.clone()),
@@ -69,11 +87,12 @@ pub fn to_nfo(m: &MediaMetadata) -> String {
         ("bangumi", m.ids.bangumi.map(|v| v.to_string())),
         ("douban", m.ids.douban.clone()),
     ] {
-        if let Some(id) = id {
+        if let Some(id) = id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
             s.push_str(&format!(
-                "  <uniqueid type=\"{kind}\">{}</uniqueid>\n",
-                esc(&id)
+                "  <uniqueid type=\"{kind}\" default=\"{first_id}\">{}</uniqueid>\n",
+                esc(id)
             ));
+            first_id = false;
         }
     }
     for g in &m.genres {
@@ -127,5 +146,26 @@ mod tests {
         let x = to_nfo(&m);
         assert!(x.contains("<tvshow>"));
         assert!(x.contains("<title>A &amp; B</title>"));
+    }
+
+    #[test]
+    fn writes_one_default_id_and_omits_invalid_xml_characters() {
+        let work = MediaMetadata {
+            title: "A\0 & <B>".into(),
+            ids: crate::ExternalIds {
+                tmdb: Some(7),
+                imdb: Some("tt0123456".into()),
+                ..Default::default()
+            },
+            sources: vec!["tmdb".into(), "douban".into()],
+            rating: Some(8.0),
+            ..Default::default()
+        };
+        let xml = to_nfo(&work);
+        assert!(xml.contains("<title>A &amp; &lt;B&gt;</title>"));
+        assert!(!xml.contains('\0'));
+        assert!(xml.contains("<uniqueid type=\"tmdb\" default=\"true\">7</uniqueid>"));
+        assert!(xml.contains("<uniqueid type=\"imdb\" default=\"false\">tt0123456</uniqueid>"));
+        assert!(xml.contains("<rating name=\"default\""));
     }
 }

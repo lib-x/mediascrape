@@ -9,6 +9,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[non_exhaustive]
 pub enum Error {
     /// The HTTP transport failed. The request URL is removed from the source error.
+    #[cfg(any(feature = "bangumi", feature = "douban", feature = "tmdb"))]
     #[error("http request failed")]
     Http(#[source] reqwest::Error),
     /// The provider returned an unsuccessful HTTP status.
@@ -21,6 +22,7 @@ pub enum Error {
     #[error("invalid response: {0}")]
     InvalidResponse(&'static str),
     /// A provider response could not be decoded as JSON.
+    #[cfg(any(feature = "bangumi", feature = "douban", feature = "tmdb"))]
     #[error("invalid JSON response")]
     Json(#[from] serde_json::Error),
     /// A provider exceeded the scraper deadline.
@@ -28,6 +30,7 @@ pub enum Error {
     Timeout,
 }
 
+#[cfg(any(feature = "bangumi", feature = "douban", feature = "tmdb"))]
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         Self::Http(error.without_url())
