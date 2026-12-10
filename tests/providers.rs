@@ -168,3 +168,25 @@ async fn scrape_keeps_successful_provider_results_when_a_provider_fails() {
         [("douban", Error::Status(429))]
     ));
 }
+
+#[tokio::test]
+async fn default_douban_client_identifies_itself_on_public_requests() {
+    let server = Server::run(|request| {
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("user-agent: lib-x/mediascrape/")
+        );
+        assert!(request.starts_with("GET /suggest?q=Moon "));
+        (200, json!([]))
+    })
+    .await;
+    let provider = Douban::new().endpoints(&format!("{}/suggest", server.url), &server.url);
+    assert!(
+        provider
+            .fetch(&Query::movie("Moon"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

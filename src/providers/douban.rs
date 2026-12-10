@@ -8,6 +8,11 @@ use std::fmt;
 
 const SUGGESTIONS: &str = "https://movie.douban.com/j/subject_suggest";
 const DETAILS: &str = "https://m.douban.com/rexxar/api/v2";
+const USER_AGENT: &str = concat!(
+    "lib-x/mediascrape/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/lib-x/mediascrape)"
+);
 
 /// Build the public Douban suggestion URL for a title.
 ///
@@ -120,6 +125,7 @@ pub struct Douban {
     http: reqwest::Client,
     suggestions_url: String,
     details_url: String,
+    user_agent: Option<&'static str>,
 }
 
 impl fmt::Debug for Douban {
@@ -138,7 +144,10 @@ impl Douban {
     /// Use the public Douban endpoints with a default HTTP client.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_client(reqwest::Client::new())
+        Self {
+            user_agent: Some(USER_AGENT),
+            ..Self::with_client(reqwest::Client::new())
+        }
     }
 
     /// Supply a client configured by the caller, for example with a trusted proxy.
@@ -148,6 +157,7 @@ impl Douban {
             http,
             suggestions_url: SUGGESTIONS.into(),
             details_url: DETAILS.into(),
+            user_agent: None,
         }
     }
 
@@ -165,13 +175,15 @@ impl Douban {
         params: &[(&str, &str)],
         referer: &str,
     ) -> Result<Option<T>> {
-        super::json(
-            self.http
-                .get(url)
-                .query(params)
-                .header(reqwest::header::REFERER, referer),
-        )
-        .await
+        let mut request = self
+            .http
+            .get(url)
+            .query(params)
+            .header(reqwest::header::REFERER, referer);
+        if let Some(user_agent) = self.user_agent {
+            request = request.header(reqwest::header::USER_AGENT, user_agent);
+        }
+        super::json(request).await
     }
 }
 
